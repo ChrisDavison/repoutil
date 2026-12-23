@@ -1,0 +1,44 @@
+namespace repoutil
+
+test "reads includes and excludes from config" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester")?
+        std.sys.Fs.write("/home/tester/.repoutilrc", b"# comment\n~/code\n!~/code/skip\n\n  /abs/path  \n")?
+        let (includes, excludes) = get_dirs_from_config()?
+        assert includes.len() == 2
+        assert includes[0] == "/home/tester/code"
+        assert includes[1] == "/abs/path"
+        assert excludes.len() == 1
+        assert excludes[0] == "/home/tester/code/skip"
+    }
+}
+
+test "missing config is reported" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let message = try {
+            let _ = get_dirs_from_config()?
+            ""
+        } catch {
+            AppError { message } => message
+        }
+        assert message == "No ~/.repoutilrc"
+    }
+}
+
+test "scans configured directories and drops excluded repos" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester")?
+        std.sys.Fs.write("/home/tester/.repoutilrc", b"~/code\n!~/code/skip\n")?
+        std.sys.Fs.make_dir_all("/home/tester/code/alpha")?
+        std.sys.Fs.write("/home/tester/code/alpha/.git", b"")?
+        std.sys.Fs.make_dir_all("/home/tester/code/skip")?
+        std.sys.Fs.write("/home/tester/code/skip/.git", b"")?
+        std.sys.Fs.make_dir_all("/home/tester/code/plain")?
+        let repos = get_repos_from_config()?
+        assert repos.len() == 1
+        assert repos[0] == "/home/tester/code/alpha"
+    }
+}

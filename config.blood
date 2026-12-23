@@ -1,0 +1,136 @@
+namespace repoutil
+
+fn home_dir() -> str needs { std.sys.Env } fails { AppError } {
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(value) {
+        value
+    } else {
+        fail AppError { message: "HOME is not set" }
+    }
+}
+
+/// Resolve `s` relative to $HOME, expanding a leading `~/`.
+pub fn expand_home(s: str) -> str needs { std.sys.Env } fails { AppError } {
+    let home = home_dir()?
+    if s.starts_with("~/") {
+        std.path.join(home, s[2..].clone())
+    } else {
+        std.path.join(home, s)
+    }
+}
+
+fn config_path() -> str needs { std.sys.Env } fails { AppError } {
+    expand_home(".repoutilrc")?
+}
+
+/// Read the include and exclude (`!`-prefixed) paths from ~/.repoutilrc.
+pub fn get_dirs_from_config() -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    let path = config_path()?
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+    }
+    if !exists {
+        fail AppError { message: "No ~/.repoutilrc" }
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+        std.Malformed { .. } => fail AppError { message: "~/.repoutilrc is not valid UTF-8" }
+    }
+    let includes: Vec<str> = []
+    let excludes: Vec<str> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("!") {
+            excludes.push(expand_home(line[1..].clone())?)
+        } else {
+            includes.push(expand_home(line)?)
+        }
+    }
+    (includes, excludes)
+}
+
+pub fn is_repo(p: str) -> bool needs { std.sys.Fs } {
+    let git_dir = std.path.join(p, ".git")
+    try { std.sys.Fs.exists(git_dir)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn get_repos_from_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let repos: Vec<str> = []
+    let listed: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    for entry in listed {
+        let path = std.path.join(dir, entry.name)
+        if is_repo(path) {
+            repos.push(path)
+        }
+    }
+    repos.sort()
+    repos
+}
+
+/// Every repo in ~/.repoutilrc, skipping any that are at or under an excluded path.
+pub fn get_repos_from_config() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    let (dirs, excludes) = get_dirs_from_config()?
+    let repos: Vec<str> = []
+    for dir in dirs {
+        if is_repo(dir) {
+            repos.push(dir.clone())
+        } else {
+            for found in get_repos_from_dir(dir) {
+                repos.push(found.clone())
+            }
+        }
+    }
+    let kept: Vec<str> = []
+    for repo in repos {
+        let excluded = false
+        for exc in excludes {
+            if path_starts_with(repo, exc) {
+                excluded = true
+            }
+        }
+        if !excluded {
+            kept.push(repo.clone())
+        }
+    }
+    kept.sort()
+    kept.dedup()
+    kept
+}
+
+/// Add the repo containing the current directory to ~/.repoutilrc.
+pub fn add() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { AppError } {
+    let config_filename = config_path()?
+    let repo = try { toplevel("")? } catch {
+        AppError { .. } => fail AppError { message: "Don't appear to be in a git repo." }
+    }
+    let exists = try { std.sys.Fs.exists(config_filename)? } catch {
+        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+    }
+    if exists {
+        let (includes, _) = get_dirs_from_config()?
+        if includes.contains(repo) {
+            let message = "$repo is already in ~/.repoutilrc\n"
+            try { std.sys.Stdio.write_out(message)? } catch {
+                std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+            }
+            return
+        }
+    }
+    let fd = try { std.sys.Fs.open(config_filename, std.sys.OpenHow.Append)? } catch {
+        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let line = "$repo\n"
+    try { std.sys.Fs.write_all(fd, line)? } catch {
+        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+    }
+}

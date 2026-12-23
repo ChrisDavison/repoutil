@@ -34,8 +34,8 @@ subcommand is given
 **branches**
 : list local branch names for each repo
 
-When built with the `jj` feature, **branchstat** also reports a
-per-repo count of mutable jj commits.
+In jj repositories, **branchstat** also reports a per-repo count of
+mutable jj commits.
 
 # OPTIONS
 

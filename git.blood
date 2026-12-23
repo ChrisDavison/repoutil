@@ -1,0 +1,271 @@
+namespace repoutil
+
+const SYM_AHEAD: str = "↑"
+const SYM_BEHIND: str = "↓"
+const SYM_MODIFIED: str = "±"
+const SYM_JJ_MUTABLE: str = "*"
+const MAX_CONCURRENCY: u64 = 16
+
+fn join_args(args: [str]) -> str {
+    let parts: Vec<str> = []
+    for arg in args {
+        parts.push(arg.clone())
+    }
+    std.text.join(parts, " ")
+}
+
+fn git_command(p: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    if p.len() > 0 {
+        std.sys.in_dir(mut cmd, p)
+    }
+    cmd
+}
+
+/// Run `git` in the given directory, returning stdout.
+fn git(p: str, args: [str]) -> str needs { std.sys.Process } fails { AppError } {
+    let cmd = git_command(p, args)
+    let joined = join_args(args)
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => fail AppError { message: "git $joined failed: ${output.stderr.trim()}" }
+        std.sys.IoError { kind, path } => fail AppError { message: io_error_message(kind, path) }
+    }
+    out.stdout.clone()
+}
+
+/// Root directory of the repo containing `p`.
+pub fn toplevel(p: str) -> str needs { std.sys.Process } fails { AppError } {
+    git(p, ["rev-parse", "--show-toplevel"])?.trim().clone()
+}
+
+/// Summary of `git status --porcelain=v2 --branch`.
+@derive(Eq)
+struct RepoStatus {
+    /// `.None` when HEAD is detached.
+    branch: Option<str>
+    ahead: u64
+    behind: u64
+    /// Upstream is configured but no longer exists on the remote.
+    upstream_gone: bool
+    added: u64
+    deleted: u64
+    modified: u64
+    untracked: u64
+}
+
+fn RepoStatus.parse(output: str) -> RepoStatus {
+    let status = RepoStatus {
+        branch: .None,
+        ahead: 0,
+        behind: 0,
+        upstream_gone: false,
+        added: 0,
+        deleted: 0,
+        modified: 0,
+        untracked: 0,
+    }
+    let has_upstream = false
+    let has_ab = false
+    for line in output.lines() {
+        if line.starts_with("# ") {
+            let header = line[2..].clone()
+            if header.starts_with("branch.head ") {
+                let name = header[12..].clone()
+                if name == "(detached)" {
+                    status.branch = .None
+                } else {
+                    status.branch = .Some(name.clone())
+                }
+            } else if header.starts_with("branch.upstream ") {
+                has_upstream = true
+            } else if header.starts_with("branch.ab ") {
+                has_ab = true
+                let ab = header[10..].clone()
+                for token in ab.split(" ") {
+                    if token.starts_with("+") {
+                        status.ahead = std.num.parse_u64(token[1..]) ?? 0
+                    } else if token.starts_with("-") {
+                        status.behind = std.num.parse_u64(token[1..]) ?? 0
+                    }
+                }
+            }
+            continue
+        }
+        let parts = line.split(" ")
+        if parts.len() >= 2 {
+            let kind = parts[0]
+            let xy = parts[1]
+            if kind == "?" {
+                status.untracked += 1
+            } else if kind == "1" || kind == "2" || kind == "u" {
+                if xy.starts_with("A") {
+                    status.added += 1
+                } else if xy.contains("D") {
+                    status.deleted += 1
+                } else {
+                    status.modified += 1
+                }
+            }
+        }
+    }
+    status.upstream_gone = has_upstream && !has_ab
+    status
+}
+
+fn jj_mutable_count(p: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let jj_dir = std.path.join(p, ".jj")
+    let has_jj = try { std.sys.Fs.exists(jj_dir)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !has_jj {
+        return .None
+    }
+    let cmd = std.sys.command("jj")
+    for arg in ["log", "-r", "mutable()::", "--no-graph", "-T", r#"if(!empty, "x\n")"#] {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, p)
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { .. } => return .None,
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(out.stdout.lines().len())
+}
+
+fn branchstat_row(repo: str, output: str, fmt: FormatOpts) -> Option<Row> needs { std.sys.Fs, std.sys.Process } {
+    let status = RepoStatus.parse(output)
+    let parts: Vec<str> = []
+    let tracking: Vec<str> = []
+    if status.ahead > 0 {
+        tracking.push("$SYM_AHEAD${status.ahead}")
+    }
+    if status.behind > 0 {
+        tracking.push("$SYM_BEHIND${status.behind}")
+    }
+    if status.upstream_gone {
+        tracking.push("gone")
+    }
+    if tracking.len() > 0 {
+        parts.push(fmt.paint(std.text.join(tracking, ", "), [BLUE]))
+    }
+    if status.added > 0 {
+        parts.push(fmt.paint("${status.added}+", [GREEN]))
+    }
+    if status.deleted > 0 {
+        parts.push(fmt.paint("${status.deleted}-", [RED]))
+    }
+    if status.modified > 0 {
+        parts.push(fmt.paint("${status.modified}$SYM_MODIFIED", [GREEN]))
+    }
+    if status.untracked > 0 {
+        parts.push(fmt.paint("${status.untracked}?", [YELLOW]))
+    }
+    let jj_count = jj_mutable_count(repo)
+    if jj_count is .Some(n) && n > 0 {
+        parts.push(fmt.paint("${n}$SYM_JJ_MUTABLE", [PURPLE]))
+    }
+    if parts.len() == 0 {
+        return .None
+    }
+    let branch = status.branch ?? "HEAD"
+    let note: Option<str> = if branch == "main" || branch == "master" {
+        .None
+    } else {
+        .Some("on $branch")
+    }
+    .Some(Row {
+        path_style: .Highlight,
+        note: note,
+        detail: std.text.join(parts, fmt.separator),
+    })
+}
+
+fn run_git_batch(repos: [str], args: [str]) -> Vec<Option<str>> needs { std.sys.Process, std.sys.Stdio } {
+    let cmds: Vec<std.sys.Command> = []
+    for repo in repos {
+        cmds.push(git_command(repo, args))
+    }
+    let joined = join_args(args)
+    let outputs: Option<Vec<std.sys.Output>> = try {
+        .Some(std.sys.run_batch(cmds, MAX_CONCURRENCY)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("ERR ${io_error_message(kind, path)}")
+            .None
+        }
+    }
+    let results: Vec<Option<str>> = []
+    if outputs is .None {
+        return results
+    }
+    let outs = outputs ?? []
+    for i in 0..outs.len() {
+        let out = outs[i]
+        let ok = match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        if ok {
+            results.push(.Some(out.stdout.clone()))
+        } else {
+            std.sys.Stdio.eprintln("ERR ${repos[i]}: git $joined failed: ${out.stderr.trim()}")
+            results.push(.None)
+        }
+    }
+    results
+}
+
+pub fn list(repos: [str], _fmt: FormatOpts) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    for repo in repos {
+        entries.push(Entry { repo: repo.clone(), row: Row.empty() })
+    }
+    entries
+}
+
+/// Fetch all remotes of every repo, then report each repo's branch status.
+pub fn fetch(repos: [str], fmt: FormatOpts) -> Vec<Entry> needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let fetched = run_git_batch(repos, ["fetch", "--all", "--quiet"])
+    let ok_repos: Vec<str> = []
+    for i in 0..repos.len() {
+        if fetched[i] is .Some(_) {
+            ok_repos.push(repos[i].clone())
+        }
+    }
+    branchstat(ok_repos, fmt)
+}
+
+/// List branches for each repo.
+pub fn branches(repos: [str], _fmt: FormatOpts) -> Vec<Entry> needs { std.sys.Process, std.sys.Stdio } {
+    let args = ["branch", "--format=%(if)%(HEAD)%(then)* %(else)%(if)%(worktreepath)%(then)+ %(end)%(end)%(refname:short)"]
+    let outs = run_git_batch(repos, args)
+    let entries: Vec<Entry> = []
+    for i in 0..repos.len() {
+        if outs[i] is .Some(stdout) {
+            let detail = std.text.join(stdout.lines(), " // ")
+            entries.push(Entry {
+                repo: repos[i].clone(),
+                row: Row { path_style: .Plain, note: .None, detail: detail },
+            })
+        }
+    }
+    entries
+}
+
+/// Per-branch status summary for each repo.
+pub fn branchstat(repos: [str], fmt: FormatOpts) -> Vec<Entry> needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let outs = run_git_batch(repos, ["status", "--porcelain=v2", "--branch"])
+    let entries: Vec<Entry> = []
+    for i in 0..repos.len() {
+        if outs[i] is .Some(stdout) {
+            let row = branchstat_row(repos[i], stdout, fmt)
+            if row is .Some(value) {
+                entries.push(Entry { repo: repos[i].clone(), row: value })
+            }
+        }
+    }
+    entries
+}

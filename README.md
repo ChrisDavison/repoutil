@@ -14,7 +14,7 @@ Commands include:
 - `branchstat` (ahead/behind, modified/untracked counts) — the default when no subcommand is given
 - `branches` (local branch names)
 - `list` and `add` for managing the config file
-- `jj` support (when built with the `jj` feature): branchstat also reports a count of mutable jj commits
+- `jj` support: branchstat also reports a count of mutable jj commits
 
 ## `fetch`
 
@@ -32,3 +32,13 @@ For each configured repo, show ahead/behind against its upstream plus counts of 
 ## Configuration
 
 Populate `~/.repoutilrc` with lines containing either repo paths or directories to scan for repos. Lines starting with `!` are exclusions, hiding any repo at or under that path; blank lines and `#` comments are ignored. `~` is expanded at the start of the path.
+
+## Development
+
+Written in [Blood](https://github.com/anomalyco/blood). With `blood` on `PATH`:
+
+```sh
+blood check
+blood test
+blood build -o repoutil
+```

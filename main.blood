@@ -1,0 +1,231 @@
+namespace repoutil
+
+const VERSION: str = "repoutil 0.51.0"
+
+@derive(Copy, Eq)
+pub enum Command {
+    Add,
+    List,
+    Fetch,
+    Branchstat,
+    Branches,
+}
+
+@derive(Copy, Eq)
+pub enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+@derive(Copy)
+pub struct Cli {
+    pub command: Command
+    pub color: ColorChoice
+    pub keep_home: bool
+}
+
+pub struct CliUsage {
+    pub message: str
+}
+
+fn parse_color(value: str) -> ColorChoice fails { CliUsage } {
+    if value == "auto" {
+        .Auto
+    } else if value == "always" {
+        .Always
+    } else if value == "never" {
+        .Never
+    } else {
+        fail CliUsage { message: "invalid value '$value' for '--color <COLOR>'" }
+    }
+}
+
+fn parse_command(value: str) -> Command fails { CliUsage } {
+    if value == "add" || value == "a" {
+        .Add
+    } else if value == "list" || value == "ls" || value == "l" {
+        .List
+    } else if value == "fetch" || value == "f" {
+        .Fetch
+    } else if value == "branchstat" || value == "bs" {
+        .Branchstat
+    } else if value == "branches" || value == "b" {
+        .Branches
+    } else {
+        fail CliUsage { message: "unrecognized subcommand '$value'" }
+    }
+}
+
+/// Parse command-line arguments (not including the program name).
+pub fn parse_args(args: [str]) -> Cli fails { CliUsage } {
+    let command: Option<Command> = .None
+    let color = ColorChoice.Auto
+    let keep_home = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--color" {
+            i += 1
+            if i >= args.len() {
+                fail CliUsage { message: "--color requires a value" }
+            }
+            color = parse_color(args[i])?
+        } else if arg.starts_with("--color=") {
+            color = parse_color(arg[8..])?
+        } else if arg == "-k" || arg == "--keep-home" {
+            keep_home = true
+        } else if arg.starts_with("-") {
+            fail CliUsage { message: "unexpected argument '$arg'" }
+        } else {
+            if command is .Some(_) {
+                fail CliUsage { message: "unexpected argument '$arg'" }
+            }
+            command = .Some(parse_command(arg)?)
+        }
+        i += 1
+    }
+    Cli { command: command ?? Command.Branchstat, color: color, keep_home: keep_home }
+}
+
+fn header_for(entry: Entry, common_prefix: Option<str>, fmt: FormatOpts) -> (str, u64) {
+    let path = remove_common_ancestor(entry.repo, common_prefix)
+    let width = char_count(path)
+    let header = match entry.row.path_style {
+        .Highlight => fmt.paint(path, [BOLD, RED]),
+        .Plain => fmt.paint(path, []),
+    }
+    let note = entry.row.note.clone()
+    if note is .Some(name) {
+        let with_note = "$header${fmt.paint(" $name", [FAINT, BLUE])}"
+        return (with_note, width + char_count(name) + 1)
+    }
+    (header, width)
+}
+
+const HELP: str = """
+repoutil - Run common operations across many repositories
+
+Usage: repoutil [COMMAND] [OPTIONS]
+
+Commands:
+  add         Add the repo containing the current directory to ~/.repoutilrc [aliases: a]
+  list        List directories (or glob matches) tracked from ~/.repoutilrc [aliases: ls, l]
+  fetch       Fetch commits and tags [alias: f]
+  branchstat  List short status of all branches [alias: bs]
+  branches    List branches [alias: b]
+
+Options:
+      --color <COLOR>  Colorize output: auto (default), always, or never [possible values: auto, always, never]
+  -k, --keep-home      Do not strip the common leading path from displayed repo paths
+  -h, --help           Print help
+  -V, --version        Print version
+"""
+
+fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            let _ = write_stdout(HELP)
+            return 0
+        }
+        if arg == "-V" || arg == "--version" {
+            let _ = write_stdout("$VERSION\n")
+            return 0
+        }
+    }
+    let parsed: Option<Cli> = try {
+        .Some(parse_args(args)?)
+    } catch {
+        CliUsage { message } => {
+            std.sys.Stdio.eprintln(message)
+            .None
+        }
+    }
+    let cli = match parsed {
+        .Some(value) => value,
+        .None => return 2,
+    }
+    if cli.command == .Add {
+        let ok = try {
+            add()?
+            true
+        } catch {
+            AppError { message } => {
+                std.sys.Stdio.eprintln("Error: $message")
+                false
+            }
+        }
+        return if ok { 0 } else { 1 }
+    }
+    let loaded: Option<Vec<str>> = try {
+        .Some(get_repos_from_config()?)
+    } catch {
+        AppError { message } => {
+            std.sys.Stdio.eprintln("Error: $message")
+            .None
+        }
+    }
+    let repos = match loaded {
+        .Some(value) => value,
+        .None => return 1,
+    }
+    let common_prefix: Option<str> = if cli.keep_home {
+        .None
+    } else {
+        .Some(common_ancestor(repos))
+    }
+    let no_color = match cli.color {
+        .Always => false,
+        .Never => true,
+        .Auto => !should_color_stdout(),
+    }
+    let separator = apply_color(" · ", no_color, [BOLD, BLACK])
+    let fmt = FormatOpts { no_color: no_color, separator: separator }
+    let entries = match cli.command {
+        .Fetch => fetch(repos, fmt),
+        .Branchstat => branchstat(repos, fmt),
+        .Branches => branches(repos, fmt),
+        _ => list(repos, fmt),
+    }
+    let headers: Vec<(str, u64)> = []
+    for i in 0..entries.len() {
+        headers.push(header_for(entries[i], common_prefix, fmt))
+    }
+    let column = 0
+    for header in headers {
+        if header.1 > column {
+            column = header.1
+        }
+    }
+    let output = ""
+    for i in 0..entries.len() {
+        output.push(headers[i].0.clone())
+        let detail = entries[i].row.detail.clone()
+        if detail.len() == 0 {
+            output.push("\n")
+        } else {
+            let padding = column - headers[i].1
+            for _ in 0..padding {
+                output.push(" ")
+            }
+            output.push("  ")
+            output.push(detail)
+            output.push("\n")
+        }
+    }
+    if write_stdout(output) {
+        0
+    } else {
+        1
+    }
+}

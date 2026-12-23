@@ -1,0 +1,40 @@
+namespace repoutil
+
+test "no arguments defaults to branchstat and auto colour" {
+    let cli = parse_args([])?
+    assert cli.command == .Branchstat
+    assert cli.color == .Auto
+    assert !cli.keep_home
+}
+
+test "parses subcommands, aliases and options" {
+    let cli = parse_args(["--color", "always", "-k", "f"])?
+    assert cli.command == .Fetch
+    assert cli.color == .Always
+    assert cli.keep_home
+    assert parse_args(["a"])?.command == .Add
+    assert parse_args(["ls"])?.command == .List
+    assert parse_args(["l"])?.command == .List
+    assert parse_args(["bs"])?.command == .Branchstat
+    assert parse_args(["b"])?.command == .Branches
+    assert parse_args(["--color=never"])?.color == .Never
+}
+
+test "rejects bad colour and unknown command" {
+    let bad_color = try { parse_args(["--color", "bogus"])?; false } catch {
+        CliUsage { .. } => true
+    }
+    let bad_cmd = try { parse_args(["nope"])?; false } catch {
+        CliUsage { .. } => true
+    }
+    let missing = try { parse_args(["--color"])?; false } catch {
+        CliUsage { .. } => true
+    }
+    assert bad_color && bad_cmd && missing
+}
+
+test "apply colour wraps and resets" {
+    assert apply_color("x", true, [BOLD]) == "x"
+    assert apply_color("x", false, []) == "x"
+    assert apply_color("x", false, [BOLD, RED]) == "\x1b[1m\x1b[31mx\x1b[0m"
+}

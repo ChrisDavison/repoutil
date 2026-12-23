@@ -1,0 +1,42 @@
+namespace repoutil
+
+test "common ancestor of several repos" {
+    let paths = ["/home/cdavison/code", "/home/cdavison/code/recipes", "/home/cdavison/strathclyde"]
+    assert common_ancestor(paths) == "/home/cdavison"
+}
+
+test "common ancestor of a single repo uses its parent" {
+    assert common_ancestor(["/home/cdavison/code"]) == "/home/cdavison"
+}
+
+test "common ancestor of unrelated relative paths is empty" {
+    assert common_ancestor(["one/a", "two/b"]) == ""
+}
+
+test "common ancestor of unrelated absolute paths is root" {
+    assert common_ancestor(["/one/a", "/two/b"]) == "/"
+}
+
+test "path prefix matches whole components only" {
+    assert path_starts_with("/home/a/b", "/home/a")
+    assert path_starts_with("/home/a", "/home/a")
+    assert path_starts_with("/home/a", "/")
+    assert !path_starts_with("/home/ab", "/home/a")
+    assert !path_starts_with("/home/a", "/home/a/b")
+}
+
+test "strip prefix leaves a relative path" {
+    assert strip_prefix("/home/a/code/recipes", "/home/a") == "code/recipes"
+    assert strip_prefix("/home/a", "/home/a") == ""
+    assert strip_prefix("/home/a/b", "/other") == "/home/a/b"
+}
+
+test "remove common ancestor uses prefix when present" {
+    assert remove_common_ancestor("/home/a/code", .Some("/home/a")) == "code"
+    assert remove_common_ancestor("/home/a/code", .None) == "/home/a/code"
+}
+
+test "char count counts code points" {
+    assert char_count("abc") == 3
+    assert char_count("café") == 4
+}

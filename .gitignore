@@ -1,2 +1,9 @@
-target/
-.vscode/settings.jsoncompletions/
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/repoutil
