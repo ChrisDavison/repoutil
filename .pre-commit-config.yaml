@@ -1,8 +1,13 @@
-# See https://pre-commit.com for more information
-# See https://pre-commit.com/hooks.html for more hooks
 repos:
--   repo: https://github.com/doublify/pre-commit-rust
-    rev: v1.0
-    hooks:
-    -   id: fmt
-    -   id: clippy
+- repo: local
+  hooks:
+  - id: blood-check
+    name: blood check
+    entry: blood check
+    language: system
+    pass_filenames: false
+  - id: blood-test
+    name: blood test
+    entry: blood test
+    language: system
+    pass_filenames: false

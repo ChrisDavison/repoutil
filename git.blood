@@ -1,0 +1,203 @@
+namespace repoutil
+
+const MAX_CONCURRENCY: u64 = 16
+const NANOS_PER_SECOND: u64 = 1_000_000_000
+const LOCAL_TIMEOUT_SECONDS: u64 = 30
+const FETCH_TIMEOUT_SECONDS: u64 = 120
+
+/// `git ARGS` in `dir`, killed after `timeout_seconds`. Git never prompts, so a remote that wants
+/// a password fails instead of waiting.
+fn git_command(dir: str, args: [str], timeout_seconds: u64) -> std.sys.Command {
+    let command = std.sys.command("env")
+    for arg in ["GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "git"] {
+        std.sys.arg(mut command, arg)
+    }
+    for arg in args {
+        std.sys.arg(mut command, arg)
+    }
+    std.sys.in_dir(mut command, dir)
+    std.sys.timeout(mut command, timeout_seconds * NANOS_PER_SECOND)
+    command
+}
+
+fn jj_command(dir: str) -> std.sys.Command {
+    let command = std.sys.command("jj")
+    for arg in ["log", "-r", "mutable()::", "--no-graph", "-T", r#"if(!empty, "x\n")"#] {
+        std.sys.arg(mut command, arg)
+    }
+    std.sys.in_dir(mut command, dir)
+    std.sys.timeout(mut command, LOCAL_TIMEOUT_SECONDS * NANOS_PER_SECOND)
+    command
+}
+
+/// Returns whether the text was written. Callers carry on without progress if it was not.
+fn show_progress(text: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_err_bytes(text)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Run every command in parallel, returning one output for each in the same order. Shows progress
+/// when stderr is a terminal.
+fn run_all(label: str, commands: Vec<std.sys.Command>) -> Vec<std.sys.Output> needs { std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let outputs: Vec<std.sys.Output> = []
+    let progress = std.sys.batch_progress()
+    let interactive = std.sys.Stdio.is_tty(2)
+    let problem = std.sys.run_batch_each(commands, MAX_CONCURRENCY, mut outputs, mut progress) { done, _output =>
+        if interactive {
+            let _ = show_progress("\r$label ${done.completed * 100 / done.total}%")
+        }
+        true
+    }
+    if interactive {
+        let _ = show_progress("\r\x1b[K")
+    }
+    // A command that could not start has its own output. No outputs at all means nothing ran.
+    if outputs.len() != commands.len() && problem is .Some(error) {
+        fail AppError { message: io_error_message(error.kind, error.path) }
+    }
+    outputs
+}
+
+/// Why a command failed, or `.None` if it succeeded.
+pub fn failure(output: std.sys.Output, action: str) -> Option<str> {
+    if output.timed_out {
+        return .Some("$action timed out")
+    }
+    let reason = match output.status {
+        .Code { code } => {
+            if code == 0 {
+                return .None
+            }
+            "exit $code"
+        },
+        .Signal { number } => "killed by signal $number",
+        .Unknown => "could not start",
+    }
+    let message = output.stderr.lines().find { line => !line.trim().is_empty() }
+    .Some("$action failed: ${message ?? reason}")
+}
+
+/// Root directory of the repo containing `dir`.
+pub fn toplevel(dir: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let output = run_all("", [git_command(dir, ["rev-parse", "--show-toplevel"], LOCAL_TIMEOUT_SECONDS)])?[0].clone()
+    if failure(output, "git") is .Some(_) {
+        fail AppError { message: "$dir is not in a git repo" }
+    }
+    output.stdout.trim_end()
+}
+
+fn last_fetch(repo: str) -> Option<i64> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat(std.path.join(repo, ".git/FETCH_HEAD"))?.modified.ns / 1_000_000_000) } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Read the state of every repo.
+pub fn read_states(repos: [Repo]) -> Vec<RepoState> needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { AppError } {
+    let commands: Vec<std.sys.Command> = []
+    let jj_commands: Vec<std.sys.Command> = []
+    let jj_repos: Vec<u64> = []
+    for i in 0..repos.len() {
+        let path = repos[i].path.clone()
+        commands.push(git_command(path, ["status", "--porcelain=v2", "--branch", "--show-stash"], LOCAL_TIMEOUT_SECONDS))
+        commands.push(git_command(path, ["for-each-ref", "--format=$REF_FORMAT", "refs/heads", "refs/remotes"], LOCAL_TIMEOUT_SECONDS))
+        commands.push(git_command(path, ["rev-list", "--branches", "--not", "--remotes", "--simplify-by-decoration"], LOCAL_TIMEOUT_SECONDS))
+        if path_exists(std.path.join(path, ".jj")) {
+            jj_repos.push(i)
+            jj_commands.push(jj_command(path))
+        }
+    }
+    commands.append_move(jj_commands)
+    let outputs = run_all("Reading", commands)?
+    let states: Vec<RepoState> = []
+    for i in 0..repos.len() {
+        let state = RepoState.default()
+        state.path = repos[i].path.clone()
+        state.tags = repos[i].tags.clone()
+        state.last_fetch = last_fetch(state.path)
+        for offset in 0..3 {
+            if state.error.is_none() {
+                state.error = failure(outputs[i * 3 + offset], "git")
+            }
+        }
+        if state.error.is_none() {
+            state.read_status(outputs[i * 3].stdout)
+            state.branches = parse_branches(outputs[i * 3 + 1].stdout, outputs[i * 3 + 2].stdout)
+        }
+        states.push(state)
+    }
+    for j in 0..jj_repos.len() {
+        let output = outputs[repos.len() * 3 + j]
+        // jj may not be installed here; git still describes the repo.
+        if failure(output, "jj").is_none() {
+            states[jj_repos[j]].jj_mutable = output.stdout.lines().len()
+        }
+    }
+    states
+}
+
+/// Fetch every remote of every repo, then read each state. A failed fetch keeps the local state.
+pub fn fetch_states(repos: [Repo]) -> Vec<RepoState> needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { AppError } {
+    let commands: Vec<std.sys.Command> = []
+    for repo in repos {
+        commands.push(git_command(repo.path, ["fetch", "--all", "--quiet"], FETCH_TIMEOUT_SECONDS))
+    }
+    let outputs = run_all("Fetching", commands)?
+    let states = read_states(repos)?
+    for i in 0..states.len() {
+        if states[i].error.is_none() {
+            states[i].error = failure(outputs[i], "fetch")
+        }
+    }
+    states
+}
+
+/// A repo after `sync`, and how many commits its branch moved forward.
+pub struct Synced {
+    state: RepoState
+    pulled: u64
+}
+
+/// Fetch every repo and fast-forward the checked-out branch of the clean ones.
+pub fn sync(repos: [Repo]) -> Vec<Synced> needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { AppError } {
+    let results: Vec<Synced> = []
+    let commands: Vec<std.sys.Command> = []
+    let updated: Vec<u64> = []
+    for state in fetch_states(repos)? {
+        if state.fast_forwardable().is_some() {
+            updated.push(results.len())
+            commands.push(git_command(state.path, ["merge", "--ff-only", "--quiet", "@{upstream}"], LOCAL_TIMEOUT_SECONDS))
+        }
+        results.push(Synced { state: state.clone(), pulled: 0 })
+    }
+    let outputs = run_all("Updating", commands)?
+    for j in 0..updated.len() {
+        let i = updated[j]
+        results[i].state.error = failure(outputs[j], "update")
+        if results[i].state.error.is_none() {
+            for b in 0..results[i].state.branches.len() {
+                if results[i].state.branches[b].current {
+                    results[i].pulled = results[i].state.branches[b].behind
+                    results[i].state.branches[b].behind = 0
+                }
+            }
+        }
+    }
+    results
+}
+
+/// Run `words` in every repo, with each one's stderr mixed into its stdout. There is no time limit.
+pub fn run_in_repos(repos: [Repo], words: [str]) -> Vec<std.sys.Output> needs { std.sys.Process, std.sys.Stdio } fails { AppError } {
+    let commands: Vec<std.sys.Command> = []
+    for repo in repos {
+        let command = std.sys.command(words[0])
+        for word in words[1..] {
+            std.sys.arg(mut command, word)
+        }
+        std.sys.in_dir(mut command, repo.path)
+        command.stderr = .MergeStdout
+        commands.push(command)
+    }
+    run_all("Running", commands)?
+}

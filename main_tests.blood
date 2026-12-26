@@ -1,0 +1,38 @@
+namespace repoutil
+
+fn is_refused(words: Vec<str>) -> bool {
+    try { let _ = cli.parse<Cli>(words)?; false } catch {
+        cli.Usage { code, .. } => code == 2
+    }
+}
+
+test "no subcommand is status with its options" {
+    let args = cli.parse<Cli>(["-af"])?
+    assert args.command is .Default { options } && options.all && options.fetch && !options.json
+    assert args.color == .Auto
+    assert !args.keep_home
+}
+
+test "parses subcommands, aliases and options" {
+    let status = cli.parse<Cli>(["bs", "work", "-k", "--color", "never", "--color=always", "--json"])?
+    assert status.command is .Status { tags, options } && tags == ["work"] && options.json
+    assert status.keep_home
+    assert status.color == .Always
+    assert cli.parse<Cli>(["ls"])?.command is .List { .. }
+    assert cli.parse<Cli>(["sync"])?.command is .Sync { .. }
+    assert cli.parse<Cli>(["rm", "x"])?.command is .Remove { path } && path == .Some("x")
+    assert cli.parse<Cli>(["a", "-t", "x", "-t", "y"])?.command is .Add { path, tag } && path == .None && tag == ["x", "y"]
+}
+
+test "run passes options through to its command" {
+    let args = cli.parse<Cli>(["run", "-t", "work", "--", "git", "log", "-1", "--color"])?
+    assert args.command is .Run { tag, words } && tag == ["work"] && words == ["git", "log", "-1", "--color"]
+    let bare = cli.parse<Cli>(["run", "git", "log", "-1"])?
+    assert bare.command is .Run { words, .. } && words == ["git", "log", "-1"]
+}
+
+test "rejects bad colours and unknown commands" {
+    assert is_refused(["--color", "bogus"])
+    assert is_refused(["--color"])
+    assert is_refused(["nope"])
+}

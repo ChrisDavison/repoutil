@@ -1,0 +1,123 @@
+namespace repoutil
+
+/// A line of the table: a label, then details in an aligned column.
+pub struct Line {
+    label: str
+    /// Visible width of `label`, which may hold colour codes.
+    width: u64
+    detail: str
+}
+
+/// Lines as text, with every detail starting in the same column.
+pub fn render_lines(lines: [Line]) -> str {
+    let column: u64 = 0
+    for line in lines {
+        column = std.num.max(column, line.width)
+    }
+    let text = ""
+    for line in lines {
+        text.push(line.label)
+        if !line.detail.is_empty() {
+            text.push(std.text.repeat(" ", column - line.width + 2))
+            text.push(line.detail)
+        }
+        text.push("\n")
+    }
+    text
+}
+
+/// A coarse age such as `3h` or `12d`.
+pub fn format_age(seconds: i64) -> str {
+    if seconds < 3600 {
+        "${std.num.max(seconds, 0) / 60}m"
+    } else if seconds < 86400 {
+        "${seconds / 3600}h"
+    } else {
+        "${seconds / 86400}d"
+    }
+}
+
+fn branch_parts(branch: Branch, fmt: FormatOpts) -> Vec<str> {
+    let tracking: Vec<str> = []
+    if branch.ahead > 0 {
+        tracking.push("↑${branch.ahead}")
+    }
+    if branch.behind > 0 {
+        tracking.push("↓${branch.behind}")
+    }
+    if branch.gone {
+        tracking.push("gone")
+    }
+    // With an upstream, the ahead count already says this.
+    if branch.unpushed && (branch.gone || branch.upstream.is_none()) {
+        tracking.push("unpushed")
+    }
+    if tracking.len() == 0 { [] } else { [fmt.paint(std.text.join(tracking, ", "), [BLUE])] }
+}
+
+fn change_parts(changes: Changes, fmt: FormatOpts) -> Vec<str> {
+    let parts: Vec<str> = []
+    if changes.added > 0 {
+        parts.push(fmt.paint("${changes.added}+", [GREEN]))
+    }
+    if changes.deleted > 0 {
+        parts.push(fmt.paint("${changes.deleted}-", [RED]))
+    }
+    if changes.modified > 0 {
+        parts.push(fmt.paint("${changes.modified}±", [GREEN]))
+    }
+    if changes.untracked > 0 {
+        parts.push(fmt.paint("${changes.untracked}?", [YELLOW]))
+    }
+    parts
+}
+
+/// The repo on one line, then its other branches. `all` also shows branches and facts that need
+/// no attention. `now` is the Unix time in seconds.
+pub fn status_lines(synced: Synced, label: str, all: bool, now: i64, fmt: FormatOpts) -> Vec<Line> {
+    let state = synced.state
+    let parts: Vec<str> = []
+    if synced.pulled > 0 {
+        parts.push(fmt.paint("updated ↓${synced.pulled}", [GREEN]))
+    }
+    for branch in state.branches {
+        if branch.current {
+            parts.append_move(branch_parts(branch, fmt))
+        }
+    }
+    parts.append_move(change_parts(state.changes, fmt))
+    if state.jj_mutable > 0 {
+        parts.push(fmt.paint("${state.jj_mutable}*", [PURPLE]))
+    }
+    if state.stashes > 0 {
+        parts.push(fmt.paint("${state.stashes} stashed", [PURPLE]))
+    }
+    if state.error is .Some(error) {
+        parts.push(fmt.paint(error, [RED]))
+    }
+    if all && state.last_fetch is .Some(fetched) {
+        parts.push(fmt.paint("fetched ${format_age(now - fetched)} ago", [FAINT]))
+    }
+    let note = if state.head is .Some(name) {
+        if name == "main" || name == "master" { "" } else { " on $name" }
+    } else if state.error.is_some() {
+        ""
+    } else {
+        " on HEAD"
+    }
+    let lines = [Line {
+        label: "${fmt.paint(label, [BOLD, RED])}${fmt.paint(note, [FAINT, BLUE])}",
+        width: char_count(label) + char_count(note),
+        detail: std.text.join(parts, fmt.separator),
+    }]
+    for branch in state.branches {
+        if !branch.current && (all || branch.needs_attention()) {
+            lines.push(Line {
+                label: "  ${fmt.paint(branch.name, [FAINT, BLUE])}",
+                width: char_count(branch.name) + 2,
+                detail: std.text.join(branch_parts(branch, fmt), fmt.separator),
+            })
+        }
+    }
+    lines
+}

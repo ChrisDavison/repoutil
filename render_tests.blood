@@ -1,0 +1,48 @@
+namespace repoutil
+
+fn plain() -> FormatOpts {
+    FormatOpts { no_color: true, separator: " · " }
+}
+
+fn sample() -> RepoState {
+    RepoState {
+        path: "/x/app",
+        head: .Some("feat"),
+        branches: [
+            Branch { name: "feat", current: true, upstream: .Some("origin/feat"), ahead: 1, behind: 2, ..Branch.default() },
+            Branch { name: "main", upstream: .Some("origin/main"), behind: 4, ..Branch.default() },
+            Branch { name: "spike", unpushed: true, ..Branch.default() },
+        ],
+        changes: Changes { modified: 3, ..Changes.default() },
+        stashes: 1,
+        last_fetch: .Some(1000),
+        ..RepoState.default()
+    }
+}
+
+test "shows a repo and the other branches needing attention" {
+    let lines = status_lines(Synced { state: sample(), pulled: 0 }, "app", false, 8200, plain())
+    assert render_lines(lines) == "app on feat  ↑1, ↓2 · 3± · 1 stashed\n  spike      unpushed\n"
+}
+
+test "all adds quiet branches and the last fetch" {
+    let lines = status_lines(Synced { state: sample(), pulled: 0 }, "app", true, 8200, plain())
+    assert render_lines(lines) == "app on feat  ↑1, ↓2 · 3± · 1 stashed · fetched 2h ago\n  main       ↓4\n  spike      unpushed\n"
+}
+
+test "shows errors and pulled commits" {
+    let state = RepoState { error: .Some("fetch timed out"), ..RepoState.default() }
+    assert render_lines(status_lines(Synced { state, pulled: 2 }, "app", false, 0, plain())) == "app  updated ↓2 · fetch timed out\n"
+}
+
+test "ages are coarse" {
+    assert format_age(-5) == "0m"
+    assert format_age(7200) == "2h"
+    assert format_age(259200) == "3d"
+}
+
+test "apply colour wraps and resets" {
+    assert apply_color("x", true, [BOLD]) == "x"
+    assert apply_color("x", false, []) == "x"
+    assert apply_color("x", false, [BOLD, RED]) == "\x1b[1m\x1b[31mx\x1b[0m"
+}

@@ -1,0 +1,46 @@
+namespace repoutil
+
+/// Three clones, each one commit behind: `behind` is clean, `dirty` has a new file, and the remote
+/// of `broken` is gone.
+const SETUP: str = """
+set -e
+git init -q -b main seed
+commit() { git -C "$$1" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "$$2"; }
+commit seed one
+for name in behind dirty broken; do git clone -q seed $$name; done
+commit seed two
+touch dirty/new
+git -C broken remote set-url origin "$$PWD/missing"
+"""
+
+test "sync fast-forwards clean repos and reports the others" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("repoutil")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let setup = std.sys.command("sh")
+        std.sys.arg(mut setup, "-c")
+        std.sys.arg(mut setup, SETUP)
+        std.sys.in_dir(mut setup, dir.path())
+        let _ = std.sys.Process.run(setup)?
+        let names: Vec<str> = ["behind", "dirty", "broken"]
+        let repos = names.map { name => Repo { path: std.path.join(dir.path(), name), tags: [] } }
+        let results = sync(repos)?
+        assert results[0].pulled == 1
+        assert !results[0].state.needs_attention()
+        assert results[1].pulled == 0
+        assert results[1].state.branches[0].behind == 1
+        assert results[1].state.changes.untracked == 1
+        assert results[2].pulled == 0
+        assert (results[2].state.error ?? "").starts_with("fetch failed: ")
+        // The local state survives a failed fetch.
+        assert results[2].state.head == .Some("main")
+    }
+}
+
+test "failures say why" {
+    let output = std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "\nfatal: no\nmore\n", timed_out: false, elapsed_ms: 0 }
+    assert failure(output, "git") == .Some("git failed: fatal: no")
+    assert failure(std.sys.Output { stderr: "", ..output.clone() }, "git") == .Some("git failed: exit 1")
+    assert failure(std.sys.Output { timed_out: true, ..output.clone() }, "git") == .Some("git timed out")
+    assert failure(std.sys.Output { status: .Code { code: 0 }, ..output.clone() }, "git") == .None
+}

@@ -1,0 +1,77 @@
+namespace repoutil
+
+fn state_with(branches: Vec<Branch>) -> RepoState {
+    let state = RepoState.default()
+    state.branches = branches.clone()
+    state
+}
+
+test "reads porcelain v2 status" {
+    let state = RepoState.default()
+    state.read_status("""
+# branch.oid 0123456789abcdef
+# branch.head feat.something
+# branch.upstream origin/feat.something
+# branch.ab +2 -1
+# stash 3
+1 M. N... 100644 100644 100644 aaa bbb staged.rs
+1 .M N... 100644 100644 100644 aaa bbb unstaged.rs
+1 MM N... 100644 100644 100644 aaa bbb both.rs
+1 A. N... 000000 100644 100644 000 bbb new.rs
+1 .D N... 100644 100644 000000 aaa aaa gone.rs
+2 R. N... 100644 100644 100644 aaa bbb R100 to.rs\tfrom.rs
+? untracked.rs
+""")
+    assert state.head == .Some("feat.something")
+    assert state.stashes == 3
+    assert state.changes == Changes { added: 1, deleted: 1, modified: 4, untracked: 1 }
+}
+
+test "detached head has no branch" {
+    let state = RepoState.default()
+    state.read_status("# branch.oid 0123\n# branch.head (detached)\n")
+    assert state.head == .None
+    assert !state.needs_attention()
+}
+
+test "parses every local branch" {
+    let refs = "*\taaa\trefs/heads/main\torigin/main\tahead 2, behind 1\n \tbbb\trefs/heads/old\torigin/old\tgone\n \tccc\trefs/heads/spike\t\t\n \tddd\trefs/heads/merged\t\t\n \teee\trefs/remotes/origin/main\t\t\n"
+    let branches = parse_branches(refs, "aaa\nccc\n")
+    assert branches.len() == 4
+    assert branches[0] == Branch {
+        name: "main",
+        current: true,
+        upstream: .Some("origin/main"),
+        ahead: 2,
+        behind: 1,
+        gone: false,
+        unpushed: true,
+    }
+    assert branches[1].gone && !branches[1].unpushed
+    assert branches[2].unpushed && branches[2].upstream == .None
+    assert !branches[3].needs_attention()
+}
+
+test "a repo with no remote has nothing unpushed" {
+    let branches = parse_branches("*\taaa\trefs/heads/main\t\t\n", "aaa\n")
+    assert !branches[0].unpushed
+}
+
+test "falling behind matters only on the checked-out branch" {
+    assert Branch { behind: 1, current: true, ..Branch.default() }.needs_attention()
+    assert !Branch { behind: 1, ..Branch.default() }.needs_attention()
+    assert Branch { ahead: 1, ..Branch.default() }.needs_attention()
+}
+
+test "only a clean branch that is purely behind can fast-forward" {
+    let behind = Branch { behind: 2, current: true, ..Branch.default() }
+    assert state_with([behind.clone()]).fast_forwardable().is_some()
+    assert state_with([Branch { ahead: 1, ..behind.clone() }]).fast_forwardable().is_none()
+    assert state_with([Branch { current: false, ..behind.clone() }]).fast_forwardable().is_none()
+    let dirty = state_with([behind.clone()])
+    dirty.changes.untracked = 1
+    assert dirty.fast_forwardable().is_none()
+    let failed = state_with([behind])
+    failed.error = .Some("fetch timed out")
+    assert failed.fast_forwardable().is_none()
+}

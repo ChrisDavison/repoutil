@@ -1,0 +1,106 @@
+namespace repoutil
+
+/// A home directory with `config` as ~/.repoutilrc and a repo at each of `repos`.
+fn make_home(config: str, repos: [str]) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Fs.make_dir_all("/home/tester")?
+    std.sys.write_text("/home/tester/.repoutilrc", config)?
+    for repo in repos {
+        std.sys.Fs.make_dir_all("/home/tester/$repo/.git")?
+    }
+}
+
+fn paths(repos: Vec<Repo>) -> str {
+    std.text.join(repos.map { repo => std.path.relative("/home/tester", repo.path) }, " ")
+}
+
+fn error_of(tags: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    try { let _ = load_repos(tags)?; "" } catch {
+        AppError { message } => message
+    }
+}
+
+test "parses paths, tags and exclusions" {
+    assert ConfigLine.parse("  # comment", "/h") == .None
+    assert ConfigLine.parse("  ", "/h") == .None
+    assert ConfigLine.parse("~/my code/x @work  @go ", "/h") == .Some(ConfigLine {
+        path: "/h/my code/x",
+        tags: ["go", "work"],
+        exclude: false,
+    })
+    assert ConfigLine.parse("!~/code/skip", "/h") == .Some(ConfigLine { path: "/h/code/skip", tags: [], exclude: true })
+    assert ConfigLine.parse("/abs/path", "/h") == .Some(ConfigLine { path: "/abs/path", tags: [], exclude: false })
+}
+
+test "component patterns" {
+    assert component_matches("*", "anything")
+    assert component_matches("api-*", "api-users")
+    assert component_matches("*-*-x", "a-b-c-x")
+    assert component_matches("caf?", "café")
+    assert !component_matches("api-*", "web")
+    assert !component_matches("a?", "a")
+}
+
+test "missing config is reported" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert error_of([]) == "No ~/.repoutilrc"
+    }
+}
+
+test "a directory is scanned one level deep, without excluded repos" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_home("~/code\n~/code\n!~/code/skip\n", ["code/alpha", "code/skip", "code/group/deep"])?
+        std.sys.Fs.make_dir_all("/home/tester/code/plain")?
+        assert paths(load_repos([])?) == "code/alpha"
+    }
+}
+
+test "patterns find repos at any depth but not inside other repos" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let repos = ["code/api-a", "code/api-a/vendor/lib", "code/web", "code/group/deep/repo", "code/.cache/x/y"]
+        make_home("~/code/**\n", repos)?
+        assert paths(load_repos([])?) == "code/api-a code/group/deep/repo code/web"
+        make_home("~/code/api-*\n", [])?
+        assert paths(load_repos([])?) == "code/api-a"
+        make_home("~/code/**\n!~/code/**/deep\n", [])?
+        assert paths(load_repos([])?) == "code/api-a code/web"
+    }
+}
+
+test "tags from every matching line select repos" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_home("~/code @personal\n~/code/api @work\n", ["code/api", "code/blog"])?
+        assert paths(load_repos(["work"])?) == "code/api"
+        assert paths(load_repos(["personal"])?) == "code/api code/blog"
+        assert error_of(["nope"]) == "no repo is tagged 'nope'"
+    }
+}
+
+test "adding and removing a repo keeps the rest of the config" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_home("# mine\n~/code", ["code/a", "other/b"])?
+        assert add("/home/tester/code/a", [])? == "/home/tester/code/a is already in ~/.repoutilrc"
+        let _ = add("/home/tester/other/b", ["work"])?
+        assert read_config()? == "# mine\n~/code\n/home/tester/other/b @work\n"
+        let _ = remove("/home/tester/other/b")?
+        assert read_config()? == "# mine\n~/code\n"
+        let _ = remove("/home/tester/code/a")?
+        assert read_config()? == "# mine\n~/code\n!/home/tester/code/a\n"
+        assert load_repos([])?.len() == 0
+        let _ = add("/home/tester/code/a", [])?
+        assert read_config()? == "# mine\n~/code\n"
+        assert paths(load_repos([])?) == "code/a"
+    }
+}
+
+test "removing an untracked repo and adding an excluded one fail" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        make_home("~/code\n!~/code/x*\n", ["code/xa"])?
+        let removed = try { remove("/home/tester/nope")? } catch { AppError { message } => message }
+        assert removed == "/home/tester/nope is not in ~/.repoutilrc"
+        let added = try { add("/home/tester/code/xa", [])? } catch { AppError { message } => message }
+        assert added == "/home/tester/code/xa is excluded by a pattern in ~/.repoutilrc"
+        assert read_config()? == "~/code\n!~/code/x*\n"
+    }
+}

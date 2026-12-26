@@ -1,0 +1,152 @@
+namespace repoutil
+
+pub struct AppError {
+    pub message: str
+}
+
+pub fn io_error_message(kind: std.sys.IoKind, path: str) -> str {
+    let base = std.sys.IoKind.message(kind)
+    if path.is_empty() {
+        base
+    } else {
+        "$base: $path"
+    }
+}
+
+pub struct FormatOpts {
+    pub no_color: bool
+    pub separator: str
+}
+
+pub fn FormatOpts.paint(opts: FormatOpts, text: str, codes: [str]) -> str {
+    apply_color(text, opts.no_color, codes)
+}
+
+pub fn code_points(s: str) -> Vec<std.text.Char> {
+    let points: Vec<std.text.Char> = []
+    for c in s.chars() {
+        points.push(c)
+    }
+    points
+}
+
+pub fn char_count(s: str) -> u64 {
+    code_points(s).len()
+}
+
+/// Whether anything is at `path`. A path that cannot be checked counts as missing.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn split_components(p: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for part in p.split("/") {
+        if !part.is_empty() && part != "." {
+            parts.push(part.clone())
+        }
+    }
+    parts
+}
+
+fn join_components(root: bool, parts: [str]) -> str {
+    let out = ""
+    if root {
+        out.push("/")
+    }
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push("/")
+        }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+fn parent_path(p: str) -> str {
+    let root = p.starts_with("/")
+    let parts = split_components(p)
+    if parts.len() == 0 {
+        if root {
+            return "/"
+        }
+        return ""
+    }
+    let kept = parts.slice(0, parts.len() - 1)
+    join_components(root, kept)
+}
+
+pub fn path_starts_with(path: str, prefix: str) -> bool {
+    if prefix.is_empty() {
+        return true
+    }
+    let path_root = path.starts_with("/")
+    let prefix_root = prefix.starts_with("/")
+    if path_root != prefix_root && !prefix.is_empty() {
+        return false
+    }
+    let path_parts = split_components(path)
+    let prefix_parts = split_components(prefix)
+    if prefix_parts.len() > path_parts.len() {
+        return false
+    }
+    for i in 0..prefix_parts.len() {
+        if path_parts[i] != prefix_parts[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn strip_prefix(path: str, prefix: str) -> str {
+    if !path_starts_with(path, prefix) {
+        return path.clone()
+    }
+    if prefix.is_empty() {
+        return path.clone()
+    }
+    let path_parts = split_components(path)
+    let prefix_parts = split_components(prefix)
+    let rest = path_parts.slice(prefix_parts.len(), path_parts.len())
+    join_components(false, rest)
+}
+
+/// Longest path containing every repo. A single repo uses its parent, so its
+/// own name stays visible.
+pub fn common_ancestor(paths: [str]) -> str {
+    if paths.len() == 0 {
+        return ""
+    }
+    if paths.len() == 1 {
+        return parent_path(paths[0])
+    }
+    let root = paths[0].starts_with("/")
+    let first = split_components(paths[0])
+    let shared = first.len()
+    for i in 1..paths.len() {
+        if paths[i].starts_with("/") != root {
+            return ""
+        }
+        let parts = split_components(paths[i])
+        if parts.len() < shared {
+            shared = parts.len()
+        }
+        for j in 0..shared {
+            if parts[j] != first[j] {
+                shared = j
+                break
+            }
+        }
+    }
+    let prefix = first.slice(0, shared)
+    join_components(root, prefix)
+}
+
+pub fn remove_common_ancestor(repo: str, common: Option<str>) -> str {
+    if common is .Some(prefix) {
+        return strip_prefix(repo, prefix)
+    }
+    repo.clone()
+}
