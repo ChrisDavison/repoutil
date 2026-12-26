@@ -22,20 +22,18 @@ pub fn FormatOpts.paint(opts: FormatOpts, text: str, codes: [str]) -> str {
     apply_color(text, opts.no_color, codes)
 }
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Default)
 pub enum PathStyle {
+    @std.Default(default)
     Plain,
     Highlight,
 }
 
+@derive(Default)
 pub struct Row {
     pub path_style: PathStyle
     pub note: Option<str>
     pub detail: str
-}
-
-pub fn Row.empty() -> Row {
-    Row { path_style: .Plain, note: .None, detail: "" }
 }
 
 pub struct Entry {

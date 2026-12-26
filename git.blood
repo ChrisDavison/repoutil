@@ -42,7 +42,7 @@ pub fn toplevel(p: str) -> str needs { std.sys.Process } fails { AppError } {
 }
 
 /// Summary of `git status --porcelain=v2 --branch`.
-@derive(Eq)
+@derive(Eq, Default)
 struct RepoStatus {
     /// `.None` when HEAD is detached.
     branch: Option<str>
@@ -57,16 +57,7 @@ struct RepoStatus {
 }
 
 fn RepoStatus.parse(output: str) -> RepoStatus {
-    let status = RepoStatus {
-        branch: .None,
-        ahead: 0,
-        behind: 0,
-        upstream_gone: false,
-        added: 0,
-        deleted: 0,
-        modified: 0,
-        untracked: 0,
-    }
+    let status = RepoStatus.default()
     let has_upstream = false
     let has_ab = false
     for line in output.lines() {
@@ -221,7 +212,7 @@ fn run_git_batch(repos: [str], args: [str]) -> Vec<Option<str>> needs { std.sys.
 pub fn list(repos: [str], _fmt: FormatOpts) -> Vec<Entry> {
     let entries: Vec<Entry> = []
     for repo in repos {
-        entries.push(Entry { repo: repo.clone(), row: Row.empty() })
+        entries.push(Entry { repo: repo.clone(), row: Row.default() })
     }
     entries
 }

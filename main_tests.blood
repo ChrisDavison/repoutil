@@ -1,34 +1,34 @@
 namespace repoutil
 
-test "no arguments defaults to branchstat and auto colour" {
-    let cli = parse_args([])?
-    assert cli.command == .Branchstat
-    assert cli.color == .Auto
-    assert !cli.keep_home
+test "no arguments runs the default command and auto colour" {
+    let args = cli.parse<Cli>([])?
+    assert args.command == .Default
+    assert args.color == .Auto
+    assert !args.keep_home
 }
 
 test "parses subcommands, aliases and options" {
-    let cli = parse_args(["--color", "always", "-k", "f"])?
-    assert cli.command == .Fetch
-    assert cli.color == .Always
-    assert cli.keep_home
-    assert parse_args(["a"])?.command == .Add
-    assert parse_args(["ls"])?.command == .List
-    assert parse_args(["l"])?.command == .List
-    assert parse_args(["bs"])?.command == .Branchstat
-    assert parse_args(["b"])?.command == .Branches
-    assert parse_args(["--color=never"])?.color == .Never
+    let args = cli.parse<Cli>(["--color", "always", "-k", "f"])?
+    assert args.command == .Fetch
+    assert args.color == .Always
+    assert args.keep_home
+    assert cli.parse<Cli>(["a"])?.command == .Add
+    assert cli.parse<Cli>(["ls"])?.command == .List
+    assert cli.parse<Cli>(["l"])?.command == .List
+    assert cli.parse<Cli>(["bs"])?.command == .Branchstat
+    assert cli.parse<Cli>(["b"])?.command == .Branches
+    assert cli.parse<Cli>(["--color=never"])?.color == .Never
 }
 
 test "rejects bad colour and unknown command" {
-    let bad_color = try { parse_args(["--color", "bogus"])?; false } catch {
-        CliUsage { .. } => true
+    let bad_color = try { cli.parse<Cli>(["--color", "bogus"])?; false } catch {
+        cli.Usage { code, .. } => code == 2
     }
-    let bad_cmd = try { parse_args(["nope"])?; false } catch {
-        CliUsage { .. } => true
+    let bad_cmd = try { cli.parse<Cli>(["nope"])?; false } catch {
+        cli.Usage { code, .. } => code == 2
     }
-    let missing = try { parse_args(["--color"])?; false } catch {
-        CliUsage { .. } => true
+    let missing = try { cli.parse<Cli>(["--color"])?; false } catch {
+        cli.Usage { code, .. } => code == 2
     }
     assert bad_color && bad_cmd && missing
 }
@@ -37,4 +37,11 @@ test "apply colour wraps and resets" {
     assert apply_color("x", true, [BOLD]) == "x"
     assert apply_color("x", false, []) == "x"
     assert apply_color("x", false, [BOLD, RED]) == "\x1b[1m\x1b[31mx\x1b[0m"
+}
+
+test "options may follow the subcommand and the last colour wins" {
+    let args = cli.parse<Cli>(["bs", "-k", "--color", "never", "--color=always"])?
+    assert args.command == .Branchstat
+    assert args.keep_home
+    assert args.color == .Always
 }

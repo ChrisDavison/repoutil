@@ -1,91 +1,32 @@
 namespace repoutil
 
-const VERSION: str = "repoutil 0.51.0"
+const VERSION: str = "0.51.0"
 
-@derive(Copy, Eq)
+@derive(cli.Command, Copy, Eq)
 pub enum Command {
+    /// No subcommand given: same as `Branchstat`.
+    @cli.Command(root: true)
+    Default,
+    @cli.Command(alias: "a", help: "Add the repo containing the current directory to ~/.repoutilrc")
     Add,
+    @cli.Command(alias: "ls l", help: "List directories (or glob matches) tracked from ~/.repoutilrc")
     List,
+    @cli.Command(alias: "f", help: "Fetch commits and tags")
     Fetch,
+    @cli.Command(alias: "bs", help: "List short status of all branches (the default)")
     Branchstat,
+    @cli.Command(alias: "b", help: "List branches")
     Branches,
 }
 
-@derive(Copy, Eq)
-pub enum ColorChoice {
-    Auto,
-    Always,
-    Never,
-}
-
-@derive(Copy)
+/// Run common operations across many repositories
+@derive(cli.Command, Copy)
 pub struct Cli {
     pub command: Command
-    pub color: ColorChoice
+    @cli.Command(default: "auto", last_wins: true, help: "Colorize output")
+    pub color: std.sys.ColorMode
+    @cli.Command(short: "k", help: "Do not strip the common leading path from displayed repo paths")
     pub keep_home: bool
-}
-
-pub struct CliUsage {
-    pub message: str
-}
-
-fn parse_color(value: str) -> ColorChoice fails { CliUsage } {
-    if value == "auto" {
-        .Auto
-    } else if value == "always" {
-        .Always
-    } else if value == "never" {
-        .Never
-    } else {
-        fail CliUsage { message: "invalid value '$value' for '--color <COLOR>'" }
-    }
-}
-
-fn parse_command(value: str) -> Command fails { CliUsage } {
-    if value == "add" || value == "a" {
-        .Add
-    } else if value == "list" || value == "ls" || value == "l" {
-        .List
-    } else if value == "fetch" || value == "f" {
-        .Fetch
-    } else if value == "branchstat" || value == "bs" {
-        .Branchstat
-    } else if value == "branches" || value == "b" {
-        .Branches
-    } else {
-        fail CliUsage { message: "unrecognized subcommand '$value'" }
-    }
-}
-
-/// Parse command-line arguments (not including the program name).
-pub fn parse_args(args: [str]) -> Cli fails { CliUsage } {
-    let command: Option<Command> = .None
-    let color = ColorChoice.Auto
-    let keep_home = false
-    let i: u64 = 0
-    while i < args.len() {
-        let arg = args[i]
-        if arg == "--color" {
-            i += 1
-            if i >= args.len() {
-                fail CliUsage { message: "--color requires a value" }
-            }
-            color = parse_color(args[i])?
-        } else if arg.starts_with("--color=") {
-            color = parse_color(arg[8..])?
-        } else if arg == "-k" || arg == "--keep-home" {
-            keep_home = true
-        } else if arg.starts_with("-") {
-            fail CliUsage { message: "unexpected argument '$arg'" }
-        } else {
-            if command is .Some(_) {
-                fail CliUsage { message: "unexpected argument '$arg'" }
-            }
-            command = .Some(parse_command(arg)?)
-        }
-        i += 1
-    }
-    Cli { command: command ?? Command.Branchstat, color: color, keep_home: keep_home }
 }
 
 fn header_for(entry: Entry, common_prefix: Option<str>, fmt: FormatOpts) -> (str, u64) {
@@ -103,25 +44,6 @@ fn header_for(entry: Entry, common_prefix: Option<str>, fmt: FormatOpts) -> (str
     (header, width)
 }
 
-const HELP: str = """
-repoutil - Run common operations across many repositories
-
-Usage: repoutil [COMMAND] [OPTIONS]
-
-Commands:
-  add         Add the repo containing the current directory to ~/.repoutilrc [aliases: a]
-  list        List directories (or glob matches) tracked from ~/.repoutilrc [aliases: ls, l]
-  fetch       Fetch commits and tags [alias: f]
-  branchstat  List short status of all branches [alias: bs]
-  branches    List branches [alias: b]
-
-Options:
-      --color <COLOR>  Colorize output: auto (default), always, or never [possible values: auto, always, never]
-  -k, --keep-home      Do not strip the common leading path from displayed repo paths
-  -h, --help           Print help
-  -V, --version        Print version
-"""
-
 fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(text)?
@@ -131,54 +53,13 @@ fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Host } {
-    let args = std.os.args()
-    for arg in args {
-        if arg == "-h" || arg == "--help" {
-            let _ = write_stdout(HELP)
-            return 0
-        }
-        if arg == "-V" || arg == "--version" {
-            let _ = write_stdout("$VERSION\n")
-            return 0
-        }
-    }
-    let parsed: Option<Cli> = try {
-        .Some(parse_args(args)?)
-    } catch {
-        CliUsage { message } => {
-            std.sys.Stdio.eprintln(message)
-            .None
-        }
-    }
-    let cli = match parsed {
-        .Some(value) => value,
-        .None => return 2,
-    }
+/// Run the parsed command, returning the exit status.
+fn run(cli: Cli) -> u8 needs { std.sys.Host } fails { AppError } {
     if cli.command == .Add {
-        let ok = try {
-            add()?
-            true
-        } catch {
-            AppError { message } => {
-                std.sys.Stdio.eprintln("Error: $message")
-                false
-            }
-        }
-        return if ok { 0 } else { 1 }
+        add()?
+        return 0
     }
-    let loaded: Option<Vec<str>> = try {
-        .Some(get_repos_from_config()?)
-    } catch {
-        AppError { message } => {
-            std.sys.Stdio.eprintln("Error: $message")
-            .None
-        }
-    }
-    let repos = match loaded {
-        .Some(value) => value,
-        .None => return 1,
-    }
+    let repos = get_repos_from_config()?
     let common_prefix: Option<str> = if cli.keep_home {
         .None
     } else {
@@ -193,7 +74,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let fmt = FormatOpts { no_color: no_color, separator: separator }
     let entries = match cli.command {
         .Fetch => fetch(repos, fmt),
-        .Branchstat => branchstat(repos, fmt),
+        .Default | .Branchstat => branchstat(repos, fmt),
         .Branches => branches(repos, fmt),
         _ => list(repos, fmt),
     }
@@ -227,5 +108,16 @@ pub fn main() -> u8 needs { std.sys.Host } {
         0
     } else {
         1
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    cli.run_as<Cli>("repoutil", "repoutil $VERSION") { args =>
+        try { run(args)? } catch {
+            AppError { message } => {
+                std.sys.Stdio.eprintln("Error: $message")
+                1
+            }
+        }
     }
 }

@@ -28,6 +28,7 @@ For each configured repo, show ahead/behind against its upstream plus counts of 
 
 - `--color <auto|always|never>`: Control colored output (a non-empty `NO_COLOR` disables colors)
 - `--keep-home`: Do not strip the common leading path from displayed repo paths
+- `--completions <SHELL>`: Print a completion script, e.g. `repoutil --completions fish > ~/.config/fish/completions/repoutil.fish`
 
 ## Configuration
 
