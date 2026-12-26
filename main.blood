@@ -1,26 +1,61 @@
 namespace repoutil
 
-const VERSION: str = "0.51.0"
+const VERSION: str = "0.52.0"
 
-@derive(cli.Command, Copy, Eq)
-pub enum Command {
-    /// No subcommand given: same as `Branchstat`.
-    @cli.Command(root: true)
-    Default,
-    @cli.Command(alias: "a", help: "Add the repo containing the current directory to ~/.repoutilrc")
-    Add,
-    @cli.Command(alias: "ls l", help: "List directories (or glob matches) tracked from ~/.repoutilrc")
-    List,
-    @cli.Command(alias: "f", help: "Fetch commits and tags")
-    Fetch,
-    @cli.Command(alias: "bs", help: "List short status of all branches (the default)")
-    Branchstat,
-    @cli.Command(alias: "b", help: "List branches")
-    Branches,
+@derive(cli.Command, Copy, Default)
+pub struct StatusOptions {
+    @cli.Command(short: "a", help: "Show every repo and branch, not only those needing attention")
+    pub all: bool
+    @cli.Command(short: "f", help: "Fetch all remotes first")
+    pub fetch: bool
+    @cli.Command(help: "Print JSON")
+    pub json: bool
 }
 
-/// Run common operations across many repositories
-@derive(cli.Command, Copy)
+@derive(cli.Command)
+pub enum Command {
+    /// No subcommand given: `Status` for every repo.
+    @cli.Command(root: true)
+    Default { options: StatusOptions },
+    @cli.Command(alias: "s bs", help: "Show repos with unfinished or unpushed work (the default)")
+    Status {
+        @cli.Command(positional: true, help: "Only repos with one of these tags")
+        tags: Vec<str>,
+        options: StatusOptions,
+    },
+    @cli.Command(help: "Fetch, then fast-forward repos with no local changes")
+    Sync {
+        @cli.Command(positional: true, help: "Only repos with one of these tags")
+        tags: Vec<str>,
+    },
+    @cli.Command(help: "Run a command in every repo, as in `repoutil run -- git gc`")
+    Run {
+        @cli.Command(short: "t", help: "Only repos with this tag; repeat for more")
+        tag: Vec<str>,
+        @cli.Command(positional: true, trailing_var_arg: true, value_name: "COMMAND", help: "The command and its arguments")
+        words: Vec<str>,
+    },
+    @cli.Command(alias: "ls l", help: "List tracked repos")
+    List {
+        @cli.Command(positional: true, help: "Only repos with one of these tags")
+        tags: Vec<str>,
+    },
+    @cli.Command(alias: "a", help: "Track a repo in ~/.repoutilrc")
+    Add {
+        @cli.Command(positional: true, help: "A directory in the repo; the current one if omitted")
+        path: Option<str>,
+        @cli.Command(short: "t", help: "Tag the repo; repeat for more")
+        tag: Vec<str>,
+    },
+    @cli.Command(alias: "rm", help: "Stop tracking a repo")
+    Remove {
+        @cli.Command(positional: true, help: "The repo; the current one if omitted")
+        path: Option<str>,
+    },
+}
+
+/// Show which git repositories need attention
+@derive(cli.Command)
 pub struct Cli {
     pub command: Command
     @cli.Command(default: "auto", last_wins: true, help: "Colorize output")
@@ -29,85 +64,133 @@ pub struct Cli {
     pub keep_home: bool
 }
 
-fn header_for(entry: Entry, common_prefix: Option<str>, fmt: FormatOpts) -> (str, u64) {
-    let path = remove_common_ancestor(entry.repo, common_prefix)
-    let width = char_count(path)
-    let header = match entry.row.path_style {
-        .Highlight => fmt.paint(path, [BOLD, RED]),
-        .Plain => fmt.paint(path, []),
-    }
-    let note = entry.row.note.clone()
-    if note is .Some(name) {
-        let with_note = "$header${fmt.paint(" $name", [FAINT, BLUE])}"
-        return (with_note, width + char_count(name) + 1)
-    }
-    (header, width)
-}
-
-fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out(text)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
+fn print(text: str) needs { std.sys.Stdio } fails { AppError } {
+    try { std.sys.Stdio.write_out(text)? } catch {
+        std.sys.IoError { kind, path } => fail AppError { message: io_error_message(kind, path) }
     }
 }
 
-/// Run the parsed command, returning the exit status.
-fn run(cli: Cli) -> u8 needs { std.sys.Host } fails { AppError } {
-    if cli.command == .Add {
-        add()?
-        return 0
-    }
-    let repos = get_repos_from_config()?
-    let common_prefix: Option<str> = if cli.keep_home {
-        .None
-    } else {
-        .Some(common_ancestor(repos))
-    }
-    let no_color = match cli.color {
+/// How repos are shown: the path prefix to hide, and the colours.
+struct View {
+    hidden_prefix: Option<str>
+    fmt: FormatOpts
+}
+
+fn View.new(repos: Vec<Repo>, color: std.sys.ColorMode, keep_home: bool) -> View needs { std.sys.Stdio, std.sys.Env } {
+    let no_color = match color {
         .Always => false,
         .Never => true,
         .Auto => !should_color_stdout(),
     }
-    let separator = apply_color(" · ", no_color, [BOLD, BLACK])
-    let fmt = FormatOpts { no_color: no_color, separator: separator }
-    let entries = match cli.command {
-        .Fetch => fetch(repos, fmt),
-        .Default | .Branchstat => branchstat(repos, fmt),
-        .Branches => branches(repos, fmt),
-        _ => list(repos, fmt),
+    let paths = repos.map { repo => repo.path.clone() }
+    View {
+        hidden_prefix: if keep_home { .None } else { .Some(common_ancestor(paths)) },
+        fmt: FormatOpts { no_color, separator: apply_color(" · ", no_color, [BOLD, BLACK]) },
     }
-    let headers: Vec<(str, u64)> = []
-    for i in 0..entries.len() {
-        headers.push(header_for(entries[i], common_prefix, fmt))
-    }
-    let column = 0
-    for header in headers {
-        if header.1 > column {
-            column = header.1
+}
+
+fn View.label(view: View, path: str) -> str {
+    remove_common_ancestor(path, view.hidden_prefix)
+}
+
+/// Print a table of the repos that need attention, or all of them. Returns the exit status: 1 if
+/// any repo had an error.
+fn print_states(results: [Synced], all: bool, view: View) -> u8 needs { std.sys.Stdio, std.sys.Clock } fails { AppError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let lines: Vec<Line> = []
+    let status: u8 = 0
+    for result in results {
+        if result.state.error.is_some() {
+            status = 1
+        }
+        if all || result.pulled > 0 || result.state.needs_attention() {
+            lines.append_move(status_lines(result, view.label(result.state.path), all, now, view.fmt))
         }
     }
-    let output = ""
-    for i in 0..entries.len() {
-        output.push(headers[i].0.clone())
-        let detail = entries[i].row.detail.clone()
-        if detail.len() == 0 {
-            output.push("\n")
-        } else {
-            let padding = column - headers[i].1
-            for _ in 0..padding {
-                output.push(" ")
+    print(render_lines(lines))?
+    status
+}
+
+fn show_status(tags: Vec<str>, options: StatusOptions, color: std.sys.ColorMode, keep_home: bool) -> u8 needs { std.sys.Host } fails { AppError } {
+    let repos = load_repos(tags)?
+    let states = if options.fetch { fetch_states(repos)? } else { read_states(repos)? }
+    if options.json {
+        let shown = states.filter { state => options.all || state.needs_attention() }
+        print("${std.json.encode(shown)}\n")?
+        return if states.any({ state => state.error.is_some() }) { 1 } else { 0 }
+    }
+    let results = states.map { state => Synced { state: state.clone(), pulled: 0 } }
+    print_states(results, options.all, View.new(repos, color, keep_home))?
+}
+
+fn run_command(repos: [Repo], words: [str], view: View) -> u8 needs { std.sys.Host } fails { AppError } {
+    if words.len() == 0 {
+        fail AppError { message: "no command given; try `repoutil run -- git log -1`" }
+    }
+    let outputs = run_in_repos(repos, words)?
+    let status: u8 = 0
+    let text = ""
+    for i in 0..repos.len() {
+        let output = outputs[i]
+        let problem = failure(output, words[0])
+        if problem.is_none() && output.stdout.is_empty() {
+            continue
+        }
+        text.push("${view.fmt.paint(view.label(repos[i].path), [BOLD, RED])}\n")
+        text.push(output.stdout)
+        if !output.stdout.is_empty() && !output.stdout.ends_with("\n") {
+            text.push("\n")
+        }
+        if problem is .Some(message) {
+            status = 1
+            text.push("${view.fmt.paint(message, [RED])}\n")
+        }
+    }
+    print(text)?
+    status
+}
+
+/// `path` made absolute, or the current directory.
+fn absolute_path(path: Option<str>) -> str needs { std.sys.Fs } fails { AppError } {
+    try { std.sys.Fs.resolve(path ?? ".")? } catch {
+        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+    }
+}
+
+/// Run the parsed command, returning the exit status.
+fn run(args: Cli) -> u8 needs { std.sys.Host } fails { AppError } {
+    match args.command {
+        .Default { options } => show_status([], options, args.color, args.keep_home)?,
+        .Status { tags, options } => show_status(tags, options, args.color, args.keep_home)?,
+        .Sync { tags } => {
+            let repos = load_repos(tags)?
+            print_states(sync(repos)?, false, View.new(repos, args.color, args.keep_home))?
+        },
+        .Run { tag, words } => {
+            let repos = load_repos(tag)?
+            run_command(repos, words, View.new(repos, args.color, args.keep_home))?
+        },
+        .List { tags } => {
+            let repos = load_repos(tags)?
+            let view = View.new(repos, args.color, args.keep_home)
+            let lines = repos.map { repo =>
+                let label = view.label(repo.path)
+                let width = char_count(label)
+                Line { label, width, detail: std.text.join(repo.tags.map { tag => "@$tag" }, " ") }
             }
-            output.push("  ")
-            output.push(detail)
-            output.push("\n")
-        }
-    }
-    if write_stdout(output) {
-        0
-    } else {
-        1
+            print(render_lines(lines))?
+            0
+        },
+        .Add { path, tag } => {
+            print("${add(toplevel(absolute_path(path)?)?, tag)?}\n")?
+            0
+        },
+        .Remove { path } => {
+            // A named repo may already be deleted, so only the current one is looked up.
+            let repo = if path.is_some() { absolute_path(path)? } else { toplevel(absolute_path(path)?)? }
+            print("${remove(repo)?}\n")?
+            0
+        },
     }
 }
 

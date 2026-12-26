@@ -1,136 +1,301 @@
 namespace repoutil
 
-fn home_dir() -> str needs { std.sys.Env } fails { AppError } {
-    let home = std.sys.Env.var("HOME")
-    if home is .Some(value) {
-        value
-    } else {
-        fail AppError { message: "HOME is not set" }
-    }
+/// One line of ~/.repoutilrc: `PATH @tag...`, or `!PATH` to exclude.
+@derive(Eq)
+pub struct ConfigLine {
+    path: str
+    tags: Vec<str>
+    exclude: bool
 }
 
-/// Resolve `s` relative to $HOME, expanding a leading `~/`.
-pub fn expand_home(s: str) -> str needs { std.sys.Env } fails { AppError } {
-    let home = home_dir()?
-    if s.starts_with("~/") {
-        std.path.join(home, s[2..].clone())
-    } else {
-        std.path.join(home, s)
+/// A repo to work on, with the tags of every line that matched it.
+@derive(Eq)
+pub struct Repo {
+    path: str
+    tags: Vec<str>
+}
+
+fn home_dir() -> str needs { std.sys.Env } fails { AppError } {
+    let .Some(home) = std.sys.Env.var("HOME") else {
+        fail AppError { message: "HOME is not set" }
     }
+    home
 }
 
 fn config_path() -> str needs { std.sys.Env } fails { AppError } {
-    expand_home(".repoutilrc")?
+    std.path.join(home_dir()?, ".repoutilrc")
 }
 
-/// Read the include and exclude (`!`-prefixed) paths from ~/.repoutilrc.
-pub fn get_dirs_from_config() -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { AppError } {
-    let path = config_path()?
-    let exists = try { std.sys.Fs.exists(path)? } catch {
-        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+/// `.None` for blank lines and comments. Relative paths and `~/` start at `home`.
+pub fn ConfigLine.parse(line: str, home: str) -> Option<ConfigLine> {
+    let text = line.trim()
+    if text.is_empty() || text.starts_with("#") {
+        return .None
     }
-    if !exists {
-        fail AppError { message: "No ~/.repoutilrc" }
-    }
-    let text = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
-        std.Malformed { .. } => fail AppError { message: "~/.repoutilrc is not valid UTF-8" }
-    }
-    let includes: Vec<str> = []
-    let excludes: Vec<str> = []
-    for raw_line in text.lines() {
-        let line = raw_line.trim()
-        if line.is_empty() || line.starts_with("#") {
-            continue
+    let exclude = text.starts_with("!")
+    let words = (if exclude { text[1..].clone() } else { text.clone() }).split(" ")
+    let tags: Vec<str> = []
+    while words.len() > 1 && (words[words.len() - 1].is_empty() || words[words.len() - 1].starts_with("@")) {
+        let word = words.pop() ?? ""
+        if word.len() > 1 {
+            tags.push(word[1..].clone())
         }
-        if line.starts_with("!") {
-            excludes.push(expand_home(line[1..].clone())?)
+    }
+    let path = std.text.join(words, " ")
+    let relative = if path == "~" { "" } else if path.starts_with("~/") { path[2..].clone() } else { path }
+    .Some(ConfigLine { path: std.path.join(home, relative), tags, exclude })
+}
+
+fn parse_config(text: str, home: str) -> Vec<ConfigLine> {
+    let lines: Vec<ConfigLine> = []
+    for line in text.lines() {
+        if ConfigLine.parse(line, home) is .Some(parsed) {
+            lines.push(parsed.clone())
+        }
+    }
+    lines
+}
+
+/// Match one path component against a pattern where `*` is any text and `?` is any character.
+fn component_matches(pattern: str, text: str) -> bool {
+    let wanted = code_points(pattern)
+    let given = code_points(text)
+    let p: u64 = 0
+    let t: u64 = 0
+    // Where to resume after the last `*`, and how much text it has swallowed.
+    let star: Option<u64> = .None
+    let swallowed: u64 = 0
+    while t < given.len() {
+        if p < wanted.len() && wanted[p] == '*' {
+            star = .Some(p)
+            swallowed = t
+            p += 1
+        } else if p < wanted.len() && (wanted[p] == '?' || wanted[p] == given[t]) {
+            p += 1
+            t += 1
+        } else if star is .Some(at) {
+            swallowed += 1
+            p = at + 1
+            t = swallowed
         } else {
-            includes.push(expand_home(line)?)
+            return false
         }
     }
-    (includes, excludes)
-}
-
-pub fn is_repo(p: str) -> bool needs { std.sys.Fs } {
-    let git_dir = std.path.join(p, ".git")
-    try { std.sys.Fs.exists(git_dir)? } catch {
-        std.sys.IoError { .. } => false
+    while p < wanted.len() && wanted[p] == '*' {
+        p += 1
     }
+    p == wanted.len()
 }
 
-fn get_repos_from_dir(dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let repos: Vec<str> = []
-    let listed: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(dir)?
-    } catch {
+/// Whether `pattern` matches `path` or a directory above it. `**` is any number of directories.
+fn matches_at_or_above(pattern: [str], path: [str]) -> bool {
+    if pattern.len() == 0 {
+        return true
+    }
+    if pattern[0] == "**" {
+        return matches_at_or_above(pattern[1..], path)
+            || (path.len() > 0 && matches_at_or_above(pattern, path[1..]))
+    }
+    path.len() > 0 && component_matches(pattern[0], path[0]) && matches_at_or_above(pattern[1..], path[1..])
+}
+
+pub fn is_repo(path: str) -> bool needs { std.sys.Fs } {
+    path_exists(std.path.join(path, ".git"))
+}
+
+fn list_dir(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { .. } => []
     }
-    for entry in listed {
-        let path = std.path.join(dir, entry.name)
-        if is_repo(path) {
-            repos.push(path)
-        }
-    }
-    repos.sort()
-    repos
 }
 
-/// Every repo in ~/.repoutilrc, skipping any that are at or under an excluded path.
-pub fn get_repos_from_config() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { AppError } {
-    let (dirs, excludes) = get_dirs_from_config()?
-    let repos: Vec<str> = []
-    for dir in dirs {
-        if is_repo(dir) {
-            repos.push(dir.clone())
-        } else {
-            for found in get_repos_from_dir(dir) {
-                repos.push(found.clone())
+/// `root` and every visible directory below it, without looking inside repos.
+fn directories_below(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = [root.clone()]
+    let next: u64 = 0
+    while next < found.len() {
+        let dir = found[next].clone()
+        next += 1
+        if next > 1 && is_repo(dir) {
+            continue
+        }
+        for entry in list_dir(dir) {
+            if entry.kind == .Dir && !entry.name.starts_with(".") {
+                found.push(std.path.join(dir, entry.name))
             }
         }
     }
-    let kept: Vec<str> = []
-    for repo in repos {
+    found
+}
+
+/// Every path a config pattern names. A path with no wildcards is returned as it is.
+fn expand_pattern(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    if !pattern.contains("*") && !pattern.contains("?") {
+        return [pattern.clone()]
+    }
+    let paths: Vec<str> = ["/"]
+    for component in split_components(pattern) {
+        let matched: Vec<str> = []
+        for path in paths {
+            if component == "**" {
+                matched.append_move(directories_below(path))
+            } else if component.contains("*") || component.contains("?") {
+                for entry in list_dir(path) {
+                    let hidden = entry.name.starts_with(".") && !component.starts_with(".")
+                    if !hidden && component_matches(component, entry.name) {
+                        matched.push(std.path.join(path, entry.name))
+                    }
+                }
+            } else {
+                matched.push(std.path.join(path, component))
+            }
+        }
+        paths = matched
+    }
+    paths
+}
+
+/// The repo at `path`, or else the repos directly inside it.
+fn repos_at(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if is_repo(path) {
+        return [path.clone()]
+    }
+    let repos: Vec<str> = []
+    for entry in list_dir(path) {
+        let child = std.path.join(path, entry.name)
+        if is_repo(child) {
+            repos.push(child)
+        }
+    }
+    repos
+}
+
+/// Every repo the config names, sorted by path, without excluded ones.
+pub fn find_repos(lines: [ConfigLine]) -> Vec<Repo> needs { std.sys.Fs } {
+    let tags_by_path: Map<str, Vec<str>> = Map.new()
+    for line in lines {
+        if line.exclude {
+            continue
+        }
+        for pattern_match in expand_pattern(line.path) {
+            for path in repos_at(pattern_match) {
+                let tags = tags_by_path.lookup(path) ?? []
+                tags.append_cloned(line.tags)
+                tags_by_path.insert(path.clone(), tags)
+            }
+        }
+    }
+    let paths = tags_by_path.keys_view().to_vec()
+    paths.sort()
+    let repos: Vec<Repo> = []
+    for path in paths {
+        let components = split_components(path)
         let excluded = false
-        for exc in excludes {
-            if path_starts_with(repo, exc) {
+        for line in lines {
+            if line.exclude && matches_at_or_above(split_components(line.path), components) {
                 excluded = true
             }
         }
         if !excluded {
-            kept.push(repo.clone())
+            let tags = tags_by_path.lookup(path) ?? []
+            tags.sort()
+            tags.dedup()
+            repos.push(Repo { path: path.clone(), tags })
         }
     }
-    kept.sort()
-    kept.dedup()
+    repos
+}
+
+/// The repos carrying any of `tags`, or all of them when no tag is given.
+pub fn select_repos(repos: Vec<Repo>, tags: Vec<str>) -> Vec<Repo> fails { AppError } {
+    for tag in tags {
+        if !repos.any({ repo => repo.tags.contains(tag) }) {
+            fail AppError { message: "no repo is tagged '$tag'" }
+        }
+    }
+    let selected: Vec<Repo> = []
+    for repo in repos {
+        if tags.len() == 0 || repo.tags.any({ tag => tags.contains(tag) }) {
+            selected.push(repo.clone())
+        }
+    }
+    selected
+}
+
+fn read_config() -> str needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    let config = config_path()?
+    try { std.sys.Fs.read_text(config)? } catch {
+        std.sys.IoError { kind, path } => fail AppError { message: io_error_message(kind, path) }
+        std.Malformed { .. } => fail AppError { message: "~/.repoutilrc is not valid UTF-8" }
+    }
+}
+
+/// Replaces the file a symlinked config points to, not the link.
+fn write_config(text: str) needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    let config = config_path()?
+    try { std.sys.write_text(std.sys.Fs.resolve(config)?, text)? } catch {
+        std.sys.IoError { kind, path } => fail AppError { message: io_error_message(kind, path) }
+    }
+}
+
+/// The configured repos carrying any of `tags`.
+pub fn load_repos(tags: Vec<str>) -> Vec<Repo> needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    if !path_exists(config_path()?) {
+        fail AppError { message: "No ~/.repoutilrc" }
+    }
+    select_repos(find_repos(parse_config(read_config()?, home_dir()?)), tags)?
+}
+
+/// `text` without the lines that name exactly `path`.
+fn without_lines_for(text: str, path: str, exclude: bool, home: str) -> str {
+    let kept = ""
+    for line in text.lines() {
+        let names_path = ConfigLine.parse(line, home) is .Some(parsed) && parsed.path == path && parsed.exclude == exclude
+        if !names_path {
+            kept.push("$line\n")
+        }
+    }
     kept
 }
 
-/// Add the repo containing the current directory to ~/.repoutilrc.
-pub fn add() -> () needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { AppError } {
-    let config_filename = config_path()?
-    let repo = try { toplevel("")? } catch {
-        AppError { .. } => fail AppError { message: "Don't appear to be in a git repo." }
-    }
-    let exists = try { std.sys.Fs.exists(config_filename)? } catch {
-        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
-    }
-    if exists {
-        let (includes, _) = get_dirs_from_config()?
-        if includes.contains(repo) {
-            let message = "$repo is already in ~/.repoutilrc\n"
-            try { std.sys.Stdio.write_out(message)? } catch {
-                std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
-            }
-            return
+fn tracked_repo(text: str, path: str, home: str) -> Option<Repo> needs { std.sys.Fs } {
+    find_repos(parse_config(text, home)).find { repo => repo.path == path }
+}
+
+/// Track the repo at `path`, returning what happened.
+pub fn add(path: str, tags: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    let home = home_dir()?
+    let original = if path_exists(config_path()?) { read_config()? } else { "" }
+    let text = without_lines_for(original, path, true, home)
+    let has_every_tag = tracked_repo(text, path, home) is .Some(repo) && tags.all { tag => repo.tags.contains(tag) }
+    if !has_every_tag {
+        text.push(path)
+        for tag in tags {
+            text.push(" @$tag")
         }
+        text.push("\n")
     }
-    let fd = try { std.sys.Fs.open(config_filename, std.sys.OpenHow.Append)? } catch {
-        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+    if tracked_repo(text, path, home).is_none() {
+        fail AppError { message: "$path is excluded by a pattern in ~/.repoutilrc" }
     }
-    defer std.sys.Fs.close_quiet(move fd)
-    let line = "$repo\n"
-    try { std.sys.Fs.write_all(fd, line)? } catch {
-        std.sys.IoError { kind, path: p } => fail AppError { message: io_error_message(kind, p) }
+    if has_every_tag && tracked_repo(original, path, home).is_some() {
+        return "$path is already in ~/.repoutilrc"
     }
+    write_config(text)?
+    "Tracking $path"
+}
+
+/// Stop tracking the repo at `path`, returning what happened. A repo found through a directory or
+/// a pattern is excluded instead.
+pub fn remove(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    let home = home_dir()?
+    let original = read_config()?
+    let text = without_lines_for(original, path, false, home)
+    if tracked_repo(text, path, home).is_some() {
+        text.push("!$path\n")
+    } else if parse_config(text, home).len() == parse_config(original, home).len() {
+        fail AppError { message: "$path is not in ~/.repoutilrc" }
+    }
+    write_config(text)?
+    "No longer tracking $path"
 }

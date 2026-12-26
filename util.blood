@@ -22,31 +22,23 @@ pub fn FormatOpts.paint(opts: FormatOpts, text: str, codes: [str]) -> str {
     apply_color(text, opts.no_color, codes)
 }
 
-@derive(Copy, Eq, Default)
-pub enum PathStyle {
-    @std.Default(default)
-    Plain,
-    Highlight,
-}
-
-@derive(Default)
-pub struct Row {
-    pub path_style: PathStyle
-    pub note: Option<str>
-    pub detail: str
-}
-
-pub struct Entry {
-    pub repo: str
-    pub row: Row
+pub fn code_points(s: str) -> Vec<std.text.Char> {
+    let points: Vec<std.text.Char> = []
+    for c in s.chars() {
+        points.push(c)
+    }
+    points
 }
 
 pub fn char_count(s: str) -> u64 {
-    let n = 0
-    for _ in s.chars() {
-        n += 1
+    code_points(s).len()
+}
+
+/// Whether anything is at `path`. A path that cannot be checked counts as missing.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
     }
-    n
 }
 
 fn split_components(p: str) -> Vec<str> {

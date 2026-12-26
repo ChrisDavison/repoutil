@@ -1,0 +1,123 @@
+namespace repoutil
+
+/// Files changed in the working tree, by kind.
+@derive(Copy, Eq, Default, std.Json)
+pub struct Changes {
+    added: u64
+    deleted: u64
+    modified: u64
+    untracked: u64
+}
+
+@derive(Eq, Default, std.Json)
+pub struct Branch {
+    name: str
+    /// Checked out in this working tree.
+    current: bool
+    upstream: Option<str>
+    ahead: u64
+    behind: u64
+    /// The upstream is configured but no longer exists.
+    gone: bool
+    /// The latest commit is on no remote. Always false in a repo with no remote branches.
+    unpushed: bool
+}
+
+/// Everything known about one repo at one moment.
+@derive(Eq, Default, std.Json)
+pub struct RepoState {
+    path: str
+    tags: Vec<str>
+    /// The checked-out branch, or `.None` when HEAD is detached.
+    head: Option<str>
+    branches: Vec<Branch>
+    changes: Changes
+    stashes: u64
+    jj_mutable: u64
+    /// Unix time of the last fetch, in seconds.
+    last_fetch: Option<i64>
+    /// Why this repo could not be read, fetched or updated.
+    error: Option<str>
+}
+
+pub fn Changes.is_empty(changes: Changes) -> bool {
+    changes.added + changes.deleted + changes.modified + changes.untracked == 0
+}
+
+/// Whether the branch holds work or needs a clean-up. Falling behind only matters on the
+/// checked-out branch.
+pub fn Branch.needs_attention(branch: Branch) -> bool {
+    branch.ahead > 0 || branch.gone || branch.unpushed || (branch.current && branch.behind > 0)
+}
+
+/// Stashes alone do not count: they are only shown beside something that does.
+pub fn RepoState.needs_attention(state: RepoState) -> bool {
+    state.error.is_some()
+        || !state.changes.is_empty()
+        || state.jj_mutable > 0
+        || state.branches.any { branch => branch.needs_attention() }
+}
+
+/// The checked-out branch if it can move to its upstream without a merge or touching local work.
+pub fn RepoState.fast_forwardable(state: RepoState) -> Option<Branch> {
+    if state.error.is_some() || !state.changes.is_empty() {
+        return .None
+    }
+    state.branches.find { branch => branch.current && branch.behind > 0 && branch.ahead == 0 }
+}
+
+/// Read `git status --porcelain=v2 --branch --show-stash` into `state`.
+pub fn RepoState.read_status(mut state: RepoState, output: str) {
+    for line in output.lines() {
+        if line.starts_with("# branch.head ") {
+            let name = line[14..].clone()
+            state.head = if name == "(detached)" { .None } else { .Some(name) }
+        } else if line.starts_with("# stash ") {
+            state.stashes = std.num.parse_u64(line[8..]) ?? 0
+        } else if line.starts_with("? ") {
+            state.changes.untracked += 1
+        } else if line.starts_with("1 ") || line.starts_with("2 ") || line.starts_with("u ") {
+            let kind = line.split(" ")[1].clone()
+            if kind.starts_with("A") {
+                state.changes.added += 1
+            } else if kind.contains("D") {
+                state.changes.deleted += 1
+            } else {
+                state.changes.modified += 1
+            }
+        }
+    }
+}
+
+/// Tab-separated fields for `git for-each-ref`, read by `parse_branches`.
+pub const REF_FORMAT: str = "%(HEAD)\t%(objectname)\t%(refname)\t%(upstream:short)\t%(upstream:track,nobracket)"
+
+/// Local branches from `git for-each-ref` over `refs/heads` and `refs/remotes`. `unpushed` lists
+/// the commits at branch tips that no remote has.
+pub fn parse_branches(refs: str, unpushed: str) -> Vec<Branch> {
+    let has_remote = refs.contains("\trefs/remotes/")
+    let unpushed_commits = unpushed.lines()
+    let branches: Vec<Branch> = []
+    for line in refs.lines() {
+        let fields = line.split("\t")
+        if fields.len() != 5 || !fields[2].starts_with("refs/heads/") {
+            continue
+        }
+        let branch = Branch.default()
+        branch.name = fields[2][11..].clone()
+        branch.current = fields[0] == "*"
+        branch.upstream = if fields[3].is_empty() { .None } else { .Some(fields[3].clone()) }
+        branch.unpushed = has_remote && unpushed_commits.contains(fields[1])
+        for part in fields[4].split(", ") {
+            if part == "gone" {
+                branch.gone = true
+            } else if part.starts_with("ahead ") {
+                branch.ahead = std.num.parse_u64(part[6..]) ?? 0
+            } else if part.starts_with("behind ") {
+                branch.behind = std.num.parse_u64(part[7..]) ?? 0
+            }
+        }
+        branches.push(branch)
+    }
+    branches
+}
